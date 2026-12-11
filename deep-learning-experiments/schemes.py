@@ -68,6 +68,8 @@ class Matrix(AveragingScheme):
 
 
 class TimeVaryingExponential(AveragingScheme):
+    #cheap communication: only n/2 edges active at an instant
+    #sequence of sparse pairwise networks
     def __init__(self, n, device):
         super().__init__()
         self.n = n
@@ -120,7 +122,7 @@ class DoublyStochastic(AveragingScheme):
         return m
 
 
-class Delays(AveragingScheme):
+class Delays(AveragingScheme):#look at this in more detail once you want to observe the effects on time delaying schemes
     def __init__(self, connectivity, max_delay):
         super().__init__()
         self.connectivity = connectivity > 0

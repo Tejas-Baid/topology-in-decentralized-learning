@@ -20,12 +20,18 @@ from utils.communication import pack
 from utils.communication import unpack
 from utils.timer import Timer
 
+
+# variations which cna be make:
+# 1)see things in config file: scheduled time varying learning rates
+# 2)time varying exponential topoligies or more specifically lagging time variance
+# 3)
+
 config = {
     "seed": 1,
-    "model_name": "MLP",
+    "model_name": "VGG-11",
     "non_iid_alpha": None,
     "num_data_splits": None,
-    "task": "FashionMNIST",
+    "task": "Cifar",
     "topology": "Ring",
     "learning_rate": 0.05,
     "num_epochs": 50,
@@ -55,12 +61,13 @@ def main():
     timer = Timer()
 
     forward, params = configure_model(device)
+    #forward is used for the forward pass and params is the 1d tensor which consists of all the weight of the forward pass
 
     # Broadcast the parameters over the workers
     param_matrix = torch.tile(
         params[None, :], [config["num_workers"], 1]
     )  # shape [n, d], where d is the size of the parameter vector
-    param_matrix_ema = param_matrix.clone()
+    param_matrix_ema = param_matrix.clone()# n workers have the d dimensional vector where d is the number of modal parameters
 
     def consensus_distance():
         return torch.var(param_matrix, 0, unbiased=False).sum()
@@ -71,13 +78,13 @@ def main():
         return torch.nn.functional.cross_entropy(prediction, y)
 
     # Create the network topology
-    workers = list(range(config["num_workers"]))
+    workers = list(range(config["num_workers"]))#list  = [0,1,2,3] for num = 4
     gossip_matrix: Callable = scheme_for_string(
         config["topology"], config["num_workers"], device
-    ).w
-
+    ).w #.w is:A callable method that returns the mixing matrix
+    #gossip matrix is a callable function which returns the matrix in accordance with time steo
     # CUDA streams for each worker so they can work more in parallel
-    worker_streams = [torch.cuda.Stream() for worker in workers]
+    worker_streams = [torch.cuda.Stream() for worker in workers]#for every worker in the list there is an operation stream set up
     main_stream = torch.cuda.default_stream()
 
     data_root = os.path.join(os.getenv("DATA", ""), "data")
@@ -129,7 +136,7 @@ def main():
                 num_samples=(
                     int(
                         len(training_set) * config["num_epochs"] * 4 * 100
-                    )  # plenty / never stop
+                    )  # plenty / never stop should. be enough for the iterations
                 ),
             ),
             drop_last=True,
@@ -154,16 +161,17 @@ def main():
 
     # Optimizer state
     optim_state = SGDState(momentum=torch.zeros_like(param_matrix))
-
+    #optim_state.momentum is a tensor of zeros, with the same shape and device as param_matrix (which holds your model parameters for all workers).
     # Training loop
     num_batches_per_epoch = int(
         len(training_set) // (config["batch_size"] * config["num_workers"])
     )
-    num_iterations = int(config["num_epochs"] * num_batches_per_epoch)
+    num_iterations = int(config["num_epochs"] * num_batches_per_epoch)# itne baar har worker ke weighhts update honge
     batch_num = -1
-    for lr_factor, fraction_of_training in config["step_decay"]:
+    for lr_factor, fraction_of_training in config["step_decay"]:#the learning rate can evolve during the process...
+        #LOOK AT THIS CAREFULLY LATER SINCE THIS LR STUFF IS KINDA THE POINT OF THE PAPER:make sure to change the eval_budget along with step_decay
         local_num_iterations = int(fraction_of_training * num_iterations)
-        local_eval_budget = int(fraction_of_training * config["eval_budget"])
+        local_eval_budget = int(fraction_of_training * config["eval_budget"])#Example: first 50% training at lr = 0.1, next 30% at 0.01, etc.
         for local_batch_num in range(local_num_iterations):
             batch_num += 1
             epoch = batch_num / num_batches_per_epoch
@@ -171,9 +179,10 @@ def main():
             with timer("data loading"):
                 all_images, all_labels = next(train_iterator)
                 all_images, all_labels = all_images.to(device), all_labels.to(device)
+                #all_images.shape = (batch_size * num_workers, C, H, W) 
                 xs = all_images.view(
                     config["num_workers"], config["batch_size"], *all_images.shape[1:]
-                )
+                )#xs.shape = (num_workers, batch_size, C, H, W)   ie reshaping such that it is based on iterating through workers
                 ys = all_labels.view(
                     config["num_workers"], config["batch_size"], *all_labels.shape[1:]
                 )
@@ -184,10 +193,10 @@ def main():
                 ):
                     worker_stream.wait_stream(main_stream)
                     with torch.cuda.stream(worker_stream):
-                        grad = pax.grad(loss)(params, x, y)
-                        if config["weight_decay"] > 0:
+                        grad = pax.grad(loss)(params, x, y)#gradient of the loss function with respect to the first argument
+                        if config["weight_decay"] > 0:#l2 regularization
                             grad.add_(params, alpha=config["weight_decay"])
-                        if config["momentum"] > 0:
+                        if config["momentum"] > 0:#0.9
                             momentum.mul_(config["momentum"]).add_(grad)
                         else:
                             momentum[:] = grad
@@ -234,7 +243,7 @@ def main():
                 )
 
                 def sample_workers(n=config["num_workers_to_eval"]):
-                    return torch.randperm(len(workers))[:n]
+                    return torch.randperm(len(workers))[:n]#takes n random workers/agent
 
                 for worker in sample_workers():
                     with timer("eval on test"):
@@ -328,7 +337,9 @@ def main():
     # We're done
     log_info({"state.progress": 1.0})
 
-
+def get_params(model):
+    return OrderedDict((name, p.detach().clone()) for name, p in model.named_parameters())
+    
 def configure_model(device):
     if config["model_name"] == "VGG-11":
         net = vgg11().to(device)
@@ -348,12 +359,18 @@ def configure_model(device):
 
     # Modify the forward function to take a single parameter vector instead of a dictionary
     buffer, metadata = pack_params(params)
+    # buffer is a flat tensor of all the parameters packed in a 1d tensor
+    # metadata is a tuple of two lists:
+    # - shapes: list of tuples, each tuple is the shape of a parameter
+    # - keys: list of strings, each string is the name of a parameter
 
     def forward(param_buffer, images):
-        params = unpack_params(param_buffer, metadata)
+        params = unpack_params(param_buffer, metadata)#param_buffer: a flat 1D tensor of all parameters
+        #unpack_params reshapes the flat buffer back into the original tensors.
         return orig_forward(params, images)
 
     return forward, buffer
+    # forward is a function that takes a single parameter vector and returns a prediction
 
 
 def evaluate_classifier(model, images, labels):

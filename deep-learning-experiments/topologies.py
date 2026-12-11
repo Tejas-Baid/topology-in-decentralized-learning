@@ -11,7 +11,7 @@ class Topology:
     def __init__(self, num_workers):
         self.num_workers = num_workers
 
-    def neighbors(self, worker: int) -> Iterable[int]:
+    def neighbors(self, worker: int) -> Iterable[int]:#abstract method. must be defined for every derived class instance 
         raise NotImplementedError()
 
     def degree(self, worker: int) -> int:
